@@ -16,6 +16,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.meta.ItemMeta;
 import net.sideways_sky.geyserrecipefix.config.WorkstationMode;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -23,6 +24,18 @@ import java.util.Objects;
 public class AnvilSim extends SimInventory {
     public static WorkstationMode mode;
     public static boolean forwardEnabled;
+
+    private static final Field ONLY_RENAMING_FIELD;
+    static {
+        Field field = null;
+        try {
+            field = AnvilMenu.class.getDeclaredField("onlyRenaming");
+            field.setAccessible(true);
+        } catch (ReflectiveOperationException ignored) {
+            // Fall back to repairItemCountCost safeguard if a future server renames the field.
+        }
+        ONLY_RENAMING_FIELD = field;
+    }
 
     public enum AnvilSlot {
         FIRST(10, 0),
@@ -89,7 +102,7 @@ public class AnvilSim extends SimInventory {
         AnvilSlot slot = AnvilSlot.getFromFrontIdx(frontIdx);
         if(slot == AnvilSlot.COST){return -1;}
         if(slot == AnvilSlot.FORWARD){
-            return -2;
+            return forwardEnabled ? -2 : -1;
         }
         return slot == null ? -1 : slot.backIdx;
     }
@@ -110,27 +123,135 @@ public class AnvilSim extends SimInventory {
         serverPlayer.containerSynchronizer.sendSlotChange(menu, AnvilSlot.COST.backIdx, CraftItemStack.asNMSCopy(getCostIndicator(cost, canTake)));
     }
     /**
-     * Keeps an item's custom name when it goes through the simulated anvil (issue #19).
+     * Keeps an item's custom name when it goes through the simulated anvil (issue #19) and
+     * prevents vanilla's {@code onlyRenaming} flag from skipping second-slot consumption in
+     * {@link AnvilMenu#onTake} (issue #24).
      * <p>
-     * Vanilla treats a blank rename box plus a custom-named input as "remove the name".
-     * The Java client pre-fills the box with the item's name, but this chest menu has no
-     * rename box, so the text stays blank and every custom name was dropped. We do what the
-     * Java client does: make the rename text match the input's current name, then let vanilla
-     * recompute the result.
+     * Vanilla treats a blank rename box plus a custom-named input as "remove the name", setting
+     * {@code onlyRenaming = true} whenever no vanilla repair/enchant occurred. Plugins that apply
+     * custom enchants in {@code PrepareAnvilEvent} then leave {@code onlyRenaming == true}, which
+     * causes {@code AnvilMenu#onTake} to leave slot 1 unconsumed (duplicating the book/item).
      *
      * @return true if the result was recomputed
      */
     public boolean syncRenameText(){
+        return syncRenameText(false);
+    }
+
+    /**
+     * Syncs {@link AnvilMenu#itemName} with slot 0 and clears {@code onlyRenaming}.
+     *
+     * @param preserveCustomResult when true, an earlier listener has already replaced the
+     *                             event result/cost, so {@link AnvilMenu#createResult()} is
+     *                             not re-run to avoid clobbering it
+     * @return true if the result was recomputed
+     */
+    public boolean syncRenameText(boolean preserveCustomResult){
         if(!(menu instanceof AnvilMenu anvil)){
             return false;
         }
-        net.minecraft.world.item.ItemStack input = anvil.getSlot(0).getItem();
-        String desired = input.has(DataComponents.CUSTOM_NAME) ? input.getHoverName().getString() : null;
-        if(Objects.equals(desired, anvil.itemName)){
+        net.minecraft.world.item.ItemStack input = anvil.getSlot(AnvilSlot.FIRST.backIdx).getItem();
+        boolean hasCustomName = input.has(DataComponents.CUSTOM_NAME);
+        String desired = hasCustomName ? input.getHoverName().getString() : null;
+
+        // Vanilla treats a blank/whitespace custom name (including non-breaking spaces or
+        // sprite-only components) as a name removal regardless of itemName, adding +1 cost,
+        // stripping CUSTOM_NAME, and setting onlyRenaming = true.
+        if(hasCustomName && isBlankName(desired)){
+            anvil.itemName = null;
+            if(preserveCustomResult){
+                clearOnlyRenaming(anvil);
+                return false;
+            }
+            net.minecraft.network.chat.Component blankName = input.get(DataComponents.CUSTOM_NAME);
+            input.remove(DataComponents.CUSTOM_NAME);
+            try {
+                anvil.createResult();
+            } finally {
+                input.set(DataComponents.CUSTOM_NAME, blankName);
+            }
+            net.minecraft.world.item.ItemStack result = anvil.getSlot(AnvilSlot.RESULT.backIdx).getItem();
+            if(!result.isEmpty()){
+                result.set(DataComponents.CUSTOM_NAME, blankName);
+            }
+            clearOnlyRenaming(anvil);
+            return true;
+        }
+
+        if(Objects.equals(desired, anvil.itemName) && !isOnlyRenaming(anvil)){
             return false;
         }
         anvil.itemName = desired;
+        if(preserveCustomResult){
+            clearOnlyRenaming(anvil);
+            return false;
+        }
         anvil.createResult();
+        clearOnlyRenaming(anvil);
+        return true;
+    }
+
+    /**
+     * Clears vanilla's {@code onlyRenaming} flag on this simulated anvil (which has no rename box).
+     */
+    public void clearOnlyRenaming(){
+        if(menu instanceof AnvilMenu anvil){
+            clearOnlyRenaming(anvil);
+        }
+    }
+
+    /**
+     * Ensures taking the result slot will consume the second input slot when present (issue #24).
+     * Clears {@code onlyRenaming}, falling back to {@link AnvilMenu#repairItemCountCost} only if
+     * the private field is unavailable on a future server build.
+     */
+    public void ensureSecondSlotConsumed(){
+        if(!(menu instanceof AnvilMenu anvil)){
+            return;
+        }
+        if(clearOnlyRenaming(anvil)){
+            return;
+        }
+        net.minecraft.world.item.ItemStack second = anvil.getSlot(AnvilSlot.SECOND.backIdx).getItem();
+        net.minecraft.world.item.ItemStack result = anvil.getSlot(AnvilSlot.RESULT.backIdx).getItem();
+        if(!second.isEmpty() && !result.isEmpty() && anvil.repairItemCountCost <= 0){
+            anvil.repairItemCountCost = second.getCount();
+        }
+    }
+
+    private static boolean isOnlyRenaming(AnvilMenu anvil){
+        if(ONLY_RENAMING_FIELD == null){
+            return false;
+        }
+        try {
+            return ONLY_RENAMING_FIELD.getBoolean(anvil);
+        } catch (IllegalAccessException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean clearOnlyRenaming(AnvilMenu anvil){
+        if(ONLY_RENAMING_FIELD == null){
+            return false;
+        }
+        try {
+            ONLY_RENAMING_FIELD.setBoolean(anvil, false);
+            return true;
+        } catch (IllegalAccessException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isBlankName(String name){
+        if(name == null || name.isEmpty()){
+            return true;
+        }
+        for(int i = 0; i < name.length(); i++){
+            char c = name.charAt(i);
+            if(!Character.isWhitespace(c) && !Character.isSpaceChar(c)){
+                return false;
+            }
+        }
         return true;
     }
 
