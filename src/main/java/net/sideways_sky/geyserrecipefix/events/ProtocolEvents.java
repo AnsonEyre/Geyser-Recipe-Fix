@@ -1,6 +1,7 @@
 package net.sideways_sky.geyserrecipefix.events;
 
 import com.github.retrooper.packetevents.event.*;
+import com.github.retrooper.packetevents.protocol.item.HashedStack;
 import com.github.retrooper.packetevents.protocol.item.ItemStack;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientClickWindow;
@@ -33,14 +34,22 @@ public class ProtocolEvents implements PacketListener {
                     debugInfo("Client Click Non-Sim; Wid:"+packet.getWindowId());
                     return;}
                 debugInfo("Client Click; Wid:" + packet.getWindowId() + " Slot:" + packet.getSlot() + " Slots:" + packet.getSlots());
-                packet.getSlots().ifPresent(changedSlots -> {
-                    Map<Integer, ItemStack> mapped = new HashMap<>();
-                    changedSlots.forEach((slot, item) -> {
-                        mapped.put(sim.getBackIdxFromFrontIdx(slot), item);
-                    });
+                Map<Integer, Optional<HashedStack>> hashedSlots = packet.getHashedSlots();
+                if(hashedSlots != null){
+                    packet.setHashedSlots(remapHashedSlots(hashedSlots, sim));
+                } else {
+                    packet.getSlots().ifPresent(changedSlots -> {
+                        Map<Integer, ItemStack> mapped = new HashMap<>();
+                        changedSlots.forEach((slot, item) -> {
+                            int backIdx = sim.getBackIdxFromFrontIdx(slot);
+                            if(backIdx >= 0){
+                                mapped.put(backIdx, item);
+                            }
+                        });
 
-                    packet.setSlots(Optional.of(mapped));
-                });
+                        packet.setSlots(Optional.of(mapped));
+                    });
+                }
 
                 if(packet.getSlot() == -999){
                     debugInfo("Client Click Outside");
@@ -53,9 +62,13 @@ public class ProtocolEvents implements PacketListener {
                     debugInfo("Client Click Filler");
                     return;
                 } else if (backSlot == -2) {
+                    event.setCancelled(true);
+                    sim.menu.sendAllDataToRemote();
                     if(AnvilSim.forwardEnabled && sim instanceof AnvilSim){
-                            PaperEvents.openForward(event.getPlayer());
-                        }
+                        PaperEvents.openForward(event.getPlayer());
+                    }
+                    debugInfo("Client Click Forward");
+                    return;
                 }
                 packet.setSlot(backSlot);
                 debugInfo("Client Click Completed; Wid:" + packet.getWindowId() + " Slot:" + packet.getSlot() + " Slots:" + packet.getSlots());
@@ -116,5 +129,17 @@ public class ProtocolEvents implements PacketListener {
             }
             default -> {}
         }
+    }
+
+    static Map<Integer, Optional<HashedStack>> remapHashedSlots(
+            Map<Integer, Optional<HashedStack>> hashedSlots, SimInventory sim){
+        Map<Integer, Optional<HashedStack>> mapped = new HashMap<>();
+        hashedSlots.forEach((slot, item) -> {
+            int backIdx = sim.getBackIdxFromFrontIdx(slot);
+            if(backIdx >= 0){
+                mapped.put(backIdx, item);
+            }
+        });
+        return mapped;
     }
 }
